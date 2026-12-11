@@ -120,8 +120,8 @@ async def test_scheduler_persistence() -> None:
             scheduler2.start()
             restored_count = len(scheduler2.get_jobs())
 
-            assert initial_count == 4
-            assert restored_count == 4
+            assert initial_count == 5
+            assert restored_count == 5
 
         finally:
             await shutdown_scheduler()
@@ -142,6 +142,7 @@ async def test_scheduler_job_registration() -> None:
 
             assert job_ids == {
                 "switch_to_auto",
+                "verify_auto_mode",
                 "switch_to_manual_night",
                 "check_tempo_tomorrow",
                 "monitor_batteries",

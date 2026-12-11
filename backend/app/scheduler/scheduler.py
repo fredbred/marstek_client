@@ -15,6 +15,7 @@ from app.scheduler.jobs import (
     job_monitor_batteries,
     job_switch_to_auto,
     job_switch_to_manual_night,
+    job_verify_auto_mode,
 )
 
 logger = structlog.get_logger(__name__)
@@ -90,9 +91,10 @@ def _register_jobs(scheduler: AsyncIOScheduler) -> None:
 
     Jobs configurés :
     - 06:00 : Passage mode AUTO pour la journée
+    - 06:15 : Vérification du mode Auto (rattrapage)
     - 22:00 : Check Tempo nuit, précharge seulement si rouge demain
     - 12:30 : Vérification Tempo RTE (notification seule)
-    - Toutes les 5 min : Monitoring batteries (health check + status)
+    - Toutes les MONITOR_INTERVAL_MINUTES (15) : relevé batteries + alertes
 
     Rate limiting: Les batteries sont interrogées séquentiellement avec
     un délai de 20s entre chaque pour respecter les recommandations
@@ -107,6 +109,16 @@ def _register_jobs(scheduler: AsyncIOScheduler) -> None:
         trigger=CronTrigger(hour=6, minute=0, timezone=settings.scheduler.timezone),
         id="switch_to_auto",
         name="Switch to AUTO mode (6h00)",
+        replace_existing=True,
+        max_instances=1,
+    )
+
+    # Job: Vérification du mode Auto à 6h15 (rattrapage si la bascule a échoué)
+    scheduler.add_job(
+        job_verify_auto_mode,
+        trigger=CronTrigger(hour=6, minute=15, timezone=settings.scheduler.timezone),
+        id="verify_auto_mode",
+        name="Verify AUTO mode (6h15)",
         replace_existing=True,
         max_instances=1,
     )
@@ -131,19 +143,20 @@ def _register_jobs(scheduler: AsyncIOScheduler) -> None:
         max_instances=1,
     )
 
-    # Job: Monitoring batteries toutes les 5 minutes
-    # Combine health check + status logging + alertes
-    # Respecte rate limits avec délai 20s entre batteries
+    # Job: Relevé des batteries (MONITOR_INTERVAL_MINUTES, 15 min par défaut)
+    # Status + last_seen_at + alertes (injoignable, compteur à pince, SOC 100 %).
+    # Intervalle large : l'API locale perturbe la liaison avec le CT002/CT003.
+    interval = settings.scheduler.monitor_interval_minutes
     scheduler.add_job(
         job_monitor_batteries,
-        trigger=IntervalTrigger(minutes=5, timezone=settings.scheduler.timezone),
+        trigger=IntervalTrigger(minutes=interval, timezone=settings.scheduler.timezone),
         id="monitor_batteries",
-        name="Monitor batteries (health + status, every 5min)",
+        name=f"Monitor batteries (status + alerts, every {interval}min)",
         replace_existing=True,
         max_instances=1,
     )
 
-    logger.info("scheduler_jobs_registered", job_count=4)
+    logger.info("scheduler_jobs_registered", job_count=5)
 
 
 def _setup_shutdown_handlers() -> None:

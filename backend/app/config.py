@@ -58,6 +58,14 @@ class SchedulerSettings(BaseSettings):
     manual_mode_end_hour: int = Field(
         default=6, alias="MANUAL_MODE_END_HOUR", ge=0, le=23
     )
+    # Bloque la décharge batterie la nuit (Manual 0 W de 22h à 6h) hors jour
+    # rouge Tempo. Utile en hiver quand les voitures chargent en heures creuses.
+    night_block_discharge: bool = Field(default=True, alias="NIGHT_BLOCK_DISCHARGE")
+    # Intervalle du relevé des batteries. L'API locale perturbe la liaison avec
+    # le compteur à pince (CT002/CT003) : on l'interroge le moins possible.
+    monitor_interval_minutes: int = Field(
+        default=15, alias="MONITOR_INTERVAL_MINUTES", ge=5, le=120
+    )
     timezone: str = Field(default="Europe/Paris", alias="TIMEZONE")
     max_workers: int = Field(default=4, alias="SCHEDULER_MAX_WORKERS", ge=1, le=20)
 

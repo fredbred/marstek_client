@@ -2,11 +2,16 @@
 
 import asyncio
 from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from app.core import BatteryManager, ModeController
 from app.database import async_session_maker
+
+if TYPE_CHECKING:
+    from app.models import Battery
+    from app.scheduler.alerts import AlertEvent
 
 logger = structlog.get_logger(__name__)
 
@@ -187,6 +192,19 @@ async def job_check_tempo_tomorrow() -> None:
                     action="notify_only_no_midday_charge",
                 )
 
+                from app.scheduler.alerts import alert_tracker
+
+                problems = alert_tracker.problems()
+                health = (
+                    "\n\n⚠️ Problèmes en cours (à régler avant 22h) :\n"
+                    + "\n".join(
+                        f"• Batterie {bid} : {', '.join(issues)}"
+                        for bid, issues in sorted(problems.items())
+                    )
+                    if problems
+                    else "\n\n✅ Batteries et compteur à pince OK."
+                )
+
                 await notifier.send_warning(
                     "🔴 JOUR ROUGE DEMAIN",
                     f"Date: {tomorrow.strftime('%d/%m/%Y')}\n\n"
@@ -195,7 +213,7 @@ async def job_check_tempo_tomorrow() -> None:
                     f"• 22h00: charge HC (mode Passive / type UPS, "
                     f"puissance configurée tempo_precharge_power)\n"
                     f"• 06h00: mode AUTO\n\n"
-                    f"Évitez la consommation aux heures pleines.",
+                    f"Évitez la consommation aux heures pleines.{health}",
                 )
 
                 logger.info(
@@ -217,14 +235,87 @@ async def job_check_tempo_tomorrow() -> None:
         )
 
 
-async def job_monitor_batteries() -> None:
-    """Exécuté toutes les 10 minutes - Rafraîchit le cache des batteries.
+async def _red_tempo_context() -> str | None:
+    """Indique si aujourd'hui ou demain est rouge Tempo (pour prioriser une alerte)."""
+    try:
+        from app.config import get_settings
+        from app.core.tempo_service import (
+            TempoColor,
+            TempoService,
+            scheduler_today_date,
+        )
 
-    Récupère le status de chaque batterie avec délai entre chaque
-    pour éviter le rate limiting des VenusE.
+        if not get_settings().tempo.enabled:
+            return None
+        today = scheduler_today_date()
+        async with TempoService() as tempo_service:
+            if await tempo_service.get_tempo_color(today) == TempoColor.RED:
+                return "aujourd'hui est un jour ROUGE Tempo"
+            tomorrow = today + timedelta(days=1)
+            if await tempo_service.get_tempo_color(tomorrow) == TempoColor.RED:
+                return "demain est un jour ROUGE Tempo"
+    except Exception as e:
+        logger.warning("tempo_context_failed", error=str(e))
+    return None
+
+
+async def _notify_alert_events(
+    notifier: Any, events: list[tuple["AlertEvent", "Battery"]]
+) -> None:
+    """Envoie les notifications des alertes batterie / compteur à pince."""
+    from app.scheduler.alerts import AlertEvent, alert_tracker
+
+    if not events:
+        return
+
+    red_context = None
+    if any(e in (AlertEvent.UNREACHABLE, AlertEvent.CT_LOST) for e, _ in events):
+        red_context = await _red_tempo_context()
+    red_line = f"\n\n🔴 Attention : {red_context}." if red_context else ""
+
+    for event, battery in events:
+        label = f"{battery.name} ({battery.ip_address})"
+        if event == AlertEvent.UNREACHABLE:
+            since = alert_tracker.first_failure_at(battery.id)
+            since_txt = f" depuis {since.strftime('%H:%M')}" if since else ""
+            await notifier.send_error(
+                "Batterie injoignable",
+                f"{label} ne répond plus à l'API locale{since_txt}.\n"
+                "Les bascules de mode (22h, 6h, précharge Tempo) échoueront.\n"
+                "Vérifier dans l'app Marstek que l'API locale (Open API) est "
+                f"activée et que le port est {battery.udp_port}.{red_line}",
+            )
+        elif event == AlertEvent.REACHABLE_AGAIN:
+            await notifier.send_info(
+                "Batterie de nouveau joignable", f"{label} répond à nouveau."
+            )
+        elif event == AlertEvent.CT_LOST:
+            await notifier.send_error(
+                "Compteur à pince déconnecté",
+                f"{label} ne voit plus le compteur à pince (CT) : "
+                "l'autoconsommation ne fonctionne plus.\n"
+                "Faire un reset du compteur depuis l'app Marstek, ou "
+                f"directement au tableau électrique.{red_line}",
+            )
+        elif event == AlertEvent.CT_RESTORED:
+            await notifier.send_info(
+                "Compteur à pince reconnecté",
+                f"{label} voit de nouveau le compteur à pince.",
+            )
+
+
+async def job_monitor_batteries() -> None:
+    """Relevé périodique des batteries (intervalle MONITOR_INTERVAL_MINUTES).
+
+    Interroge chaque batterie l'une après l'autre (avec délais, pour éviter le
+    rate limiting des VenusE), met à jour le cache, l'historique et
+    last_seen_at, puis envoie les alertes : batterie injoignable, compteur à
+    pince déconnecté, SOC 100 %.
     """
     logger.info("scheduled_job_started", job="monitor_batteries")
+    from app.core.marstek_client import MarstekUDPClient
     from app.notifications import Notifier
+    from app.scheduler.alerts import alert_tracker
 
     notifier = Notifier()
     today = datetime.now().strftime("%Y-%m-%d")
@@ -235,15 +326,18 @@ async def job_monitor_batteries() -> None:
 
             from app.models import Battery
 
-            manager = BatteryManager()
+            # Lecture seule : une seule tentative par requête. Une batterie qui
+            # ne répond pas sera relue au prochain relevé ; les retries
+            # multiplient le trafic, qui perturbe la liaison avec le CT.
+            manager = BatteryManager(
+                client=MarstekUDPClient(timeout=15.0, max_retries=1)
+            )
 
-            # Récupérer les batteries actives
             stmt = select(Battery).where(Battery.is_active)
             result = await db.execute(stmt)
             batteries = result.scalars().all()
-            battery_by_id = {battery.id: battery for battery in batteries}
 
-            # Rafraîchir chaque batterie avec délai de 120s
+            events = []
             for i, battery in enumerate(batteries):
                 logger.info(
                     "refreshing_battery",
@@ -251,37 +345,42 @@ async def job_monitor_batteries() -> None:
                     index=i + 1,
                     total=len(batteries),
                 )
-                await manager.refresh_single_battery(battery)
+                refreshed = await manager.refresh_single_battery(battery)
+                reachable = refreshed.get("bat_status") is not None and not (
+                    refreshed.get("stale") or refreshed.get("error")
+                )
 
-                # Attendre 120s avant la prochaine batterie (sauf la dernière)
-                if i < len(batteries) - 1:
-                    await asyncio.sleep(120.0)
-
-            # Récupérer les status depuis le cache
-            status_dict = await manager.get_all_status(db)
-
-            # Mettre à jour last_seen_at pour les batteries qui répondent (health check)
-            for battery_id, status_data in status_dict.items():
-                if "error" not in status_data:
+                if reachable:
                     await db.execute(
                         update(Battery)
-                        .where(Battery.id == battery_id)
+                        .where(Battery.id == battery.id)
                         .values(last_seen_at=datetime.utcnow())
                     )
 
+                event = alert_tracker.record_reachability(battery.id, reachable)
+                if event:
+                    events.append((event, battery))
+                if reachable:
+                    ct_event = alert_tracker.record_ct_state(
+                        battery.id, refreshed.get("ct_state")
+                    )
+                    if ct_event:
+                        events.append((ct_event, battery))
+
+                # Délai entre batteries (sauf la dernière)
+                if i < len(batteries) - 1:
+                    await asyncio.sleep(60.0)
+
             await db.commit()
+            await _notify_alert_events(notifier, events)
 
             # Logger en base de données
             await manager.log_status_to_db(db)
 
-            # Vérifier les alertes
+            status_dict = await manager.get_all_status(db)
+            battery_by_id = {battery.id: battery for battery in batteries}
             for battery_id, status_data in status_dict.items():
-                if "error" in status_data:
-                    logger.warning(
-                        "battery_monitoring_error",
-                        battery_id=battery_id,
-                        error=status_data["error"],
-                    )
+                if "error" in status_data or status_data.get("stale"):
                     continue
 
                 bat_status = status_data.get("bat_status")
@@ -292,14 +391,8 @@ async def job_monitor_batteries() -> None:
                 bat_temp = bat_status.get("bat_temp")
                 alert_battery = battery_by_id.get(battery_id)
 
-                # Alerte SOC bas
                 if soc < SOC_LOW_THRESHOLD:
-                    logger.warning(
-                        "battery_low_soc",
-                        battery_id=battery_id,
-                        soc=soc,
-                    )
-                    # TODO: Envoyer notification
+                    logger.warning("battery_low_soc", battery_id=battery_id, soc=soc)
 
                 # Notification batterie pleine (une fois par jour / batterie)
                 if (
@@ -319,16 +412,14 @@ async def job_monitor_batteries() -> None:
                         date=today,
                     )
 
-                # Alerte température élevée
                 if bat_temp and bat_temp > 45:
                     logger.warning(
                         "battery_high_temperature",
                         battery_id=battery_id,
                         temperature=bat_temp,
                     )
-                    # TODO: Envoyer notification
 
-            logger.debug("scheduled_job_completed", job="monitor_batteries")
+            logger.info("scheduled_job_completed", job="monitor_batteries")
 
         except Exception as e:
             logger.error(
@@ -338,6 +429,60 @@ async def job_monitor_batteries() -> None:
                 exc_info=True,
             )
             await db.rollback()
+
+
+async def job_verify_auto_mode() -> None:
+    """Exécuté à 6h15 - Vérifie que toutes les batteries sont bien en Auto.
+
+    Rattrape une bascule de 6h00 restée sans effet (batterie restée en Manual
+    0 W, elle ne ferait pas d'autoconsommation de la journée).
+    """
+    from app.notifications import Notifier
+
+    logger.info("scheduled_job_started", job="verify_auto_mode")
+    notifier = Notifier()
+
+    async with async_session_maker() as db:
+        try:
+            manager = BatteryManager()
+            verified = await manager.verify_mode_all(db, "auto")
+            wrong = {bid for bid, ok in verified.items() if ok is False}
+            unreadable = sorted(bid for bid, ok in verified.items() if ok is None)
+
+            if wrong:
+                controller = ModeController(manager, notification_service=notifier)
+                results = await controller._apply_mode_with_retry(
+                    db, {"mode": "auto"}, max_retries=3
+                )
+                still_wrong = sorted(bid for bid in wrong if not results.get(bid))
+                if still_wrong:
+                    await notifier.send_error(
+                        "Mode AUTO non appliqué",
+                        f"Batteries {still_wrong} toujours hors Auto après "
+                        "rattrapage de 6h15 : pas d'autoconsommation.",
+                    )
+                else:
+                    await notifier.send_warning(
+                        "Mode AUTO rattrapé",
+                        f"Batteries {sorted(wrong)} n'étaient pas en Auto à 6h15, "
+                        "corrigé.",
+                    )
+            if unreadable:
+                logger.warning("auto_mode_unverified", battery_ids=unreadable)
+
+            logger.info(
+                "scheduled_job_completed",
+                job="verify_auto_mode",
+                wrong=sorted(wrong),
+                unreadable=unreadable,
+            )
+        except Exception as e:
+            logger.error(
+                "scheduled_job_failed",
+                job="verify_auto_mode",
+                error=str(e),
+                exc_info=True,
+            )
 
 
 async def job_health_check() -> None:

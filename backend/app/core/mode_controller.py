@@ -60,6 +60,61 @@ class ModeController:
             return DEFAULT_TEMPO_CHARGE_WATTS
         return -abs(v)
 
+    # Délai avant relecture du mode (la batterie applique la commande).
+    VERIFY_DELAY_SECONDS = 20.0
+    # Délai avant une nouvelle tentative sur les batteries en échec.
+    RETRY_DELAY_SECONDS = 60.0
+
+    async def _apply_mode_with_retry(
+        self, db: AsyncSession, mode_config: dict[str, Any], max_retries: int = 3
+    ) -> dict[int, bool]:
+        """Applique un mode, le relit sur chaque batterie et réessaie les échecs.
+
+        Une batterie compte comme réussie si la commande est acceptée et si la
+        relecture (ES.GetMode) confirme le mode, ou ne peut pas être faite
+        (relecture illisible : on garde le résultat de la commande).
+        Les nouvelles tentatives ne visent que les batteries en échec.
+
+        Returns:
+            {battery_id: success}
+        """
+        import asyncio
+
+        expected = mode_config.get("mode", "")
+        results: dict[int, bool] = {}
+        pending: set[int] | None = None  # None = toutes les batteries
+
+        for attempt in range(1, max_retries + 1):
+            if attempt > 1:
+                logger.info(
+                    "retrying_mode_change",
+                    mode=expected,
+                    retry=attempt - 1,
+                    failed_batteries=sorted(pending or []),
+                )
+                await asyncio.sleep(self.RETRY_DELAY_SECONDS)
+
+            set_results = await self.battery_manager.set_mode_all(
+                db, mode_config, battery_ids=pending
+            )
+            accepted = {bid for bid, ok in set_results.items() if ok}
+
+            verified: dict[int, bool | None] = {}
+            if accepted:
+                await asyncio.sleep(self.VERIFY_DELAY_SECONDS)
+                verified = await self.battery_manager.verify_mode_all(
+                    db, expected, battery_ids=accepted
+                )
+
+            for bid, ok in set_results.items():
+                results[bid] = ok and verified.get(bid) is not False
+
+            pending = {bid for bid, ok in results.items() if not ok}
+            if not pending:
+                break
+
+        return results
+
     async def switch_to_auto_mode(
         self, db: AsyncSession, max_retries: int = 3
     ) -> dict[int, bool]:
@@ -72,27 +127,9 @@ class ModeController:
         Returns:
             Dictionnaire {battery_id: success} indiquant le succès pour chaque batterie
         """
-        import asyncio
-
         logger.info("switching_to_auto_mode", max_retries=max_retries)
 
-        mode_config = {"mode": "auto"}
-
-        results = await self.battery_manager.set_mode_all(db, mode_config)
-
-        # Retry pour les batteries en échec
-        for retry in range(1, max_retries):
-            failed = [bid for bid, success in results.items() if not success]
-            if not failed:
-                break
-            logger.info(
-                "retrying_failed_batteries", retry=retry, failed_batteries=failed
-            )
-            await asyncio.sleep(60.0)  # 60s avant retry
-            retry_results = await self.battery_manager.set_mode_all(db, mode_config)
-            for bid, success in retry_results.items():
-                if success:
-                    results[bid] = True
+        results = await self._apply_mode_with_retry(db, {"mode": "auto"}, max_retries)
 
         # Vérifier les résultats et envoyer notifications
         success_count = sum(1 for success in results.values() if success)
@@ -130,10 +167,12 @@ class ModeController:
     async def switch_to_manual_night(
         self, db: AsyncSession, max_retries: int = 3
     ) -> dict[int, bool]:
-        """Vérifie Tempo à 22h et lance uniquement la précharge rouge.
+        """Exécuté à 22h : précharge Tempo rouge ou blocage de la décharge nuit.
 
-        Si demain est rouge Tempo, charge les batteries en mode Passive / UPS.
-        Sinon, conserve le mode Auto/autoconsommation sans appel batterie.
+        - Demain rouge Tempo : charge en mode Passive / UPS.
+        - Sinon, si `NIGHT_BLOCK_DISCHARGE` (défaut) : Manual 0 W de 22h à 6h,
+          les batteries ne se déchargent pas (charge des voitures en HC).
+        - Sinon : conserve Auto/autoconsommation sans appel batterie.
 
         Args:
             db: Database session
@@ -142,8 +181,6 @@ class ModeController:
         Returns:
             Dictionnaire {battery_id: success}; vide si aucune action batterie.
         """
-        import asyncio
-
         from sqlalchemy import select
 
         from app.core.tempo_service import TempoService
@@ -186,22 +223,7 @@ class ModeController:
                 "cd_time": NIGHT_HC_PRECHARGE_DURATION_SEC,
             }
 
-            results = await self.battery_manager.set_mode_all(db, mode_config)
-
-            for retry in range(1, max_retries):
-                failed = [bid for bid, success in results.items() if not success]
-                if not failed:
-                    break
-                logger.info(
-                    "retrying_passive_precharge",
-                    retry=retry,
-                    failed_batteries=failed,
-                )
-                await asyncio.sleep(60.0)
-                retry_results = await self.battery_manager.set_mode_all(db, mode_config)
-                for bid, success in retry_results.items():
-                    if success:
-                        results[bid] = True
+            results = await self._apply_mode_with_retry(db, mode_config, max_retries)
 
             success_count = sum(1 for success in results.values() if success)
             total_count = len(results)
@@ -234,6 +256,11 @@ class ModeController:
 
             return results
 
+        from app.config import get_settings
+
+        if get_settings().scheduler.night_block_discharge:
+            return await self._block_night_discharge(db, max_retries)
+
         logger.info(
             "tempo_night_check_auto_preserved",
             max_retries=max_retries,
@@ -249,6 +276,58 @@ class ModeController:
             )
 
         return {}
+
+    async def _block_night_discharge(
+        self, db: AsyncSession, max_retries: int = 3
+    ) -> dict[int, bool]:
+        """Passe les batteries en Manual 0 W (22h-6h) : pas de décharge la nuit.
+
+        Les batteries ne se vident pas pendant la recharge des voitures en heures
+        creuses. Le job de 6h00 repasse ensuite tout en Auto.
+        """
+        from app.models.marstek_api import ManualConfig
+
+        logger.info("switching_to_manual_night_standby", max_retries=max_retries)
+
+        manual_config = ManualConfig(
+            time_num=0,
+            start_time="22:00",
+            end_time="06:00",
+            week_set=127,  # Tous les jours
+            power=0,  # 0 W : ni charge ni décharge
+            enable=1,
+        )
+        mode_config = {"mode": "manual", "config": manual_config.model_dump()}
+
+        results = await self._apply_mode_with_retry(db, mode_config, max_retries)
+
+        success_count = sum(1 for success in results.values() if success)
+        total_count = len(results)
+
+        if success_count < total_count:
+            failed_batteries = [bid for bid, success in results.items() if not success]
+            logger.warning(
+                "manual_night_partial_failure",
+                success_count=success_count,
+                total_count=total_count,
+                failed_batteries=failed_batteries,
+            )
+            await self._send_notification(
+                "⚠️ Mode nuit - Échec partiel",
+                f"{success_count}/{total_count} batteries en Manual 0 W (22h-6h). "
+                f"Batteries en échec: {failed_batteries}",
+                level="warning",
+            )
+        else:
+            logger.info("manual_night_success", battery_count=total_count)
+            await self._send_notification(
+                "🌙 Autoconsommation coupée (22h-6h)",
+                f"Toutes les batteries ({total_count}) sont en Manual 0 W : "
+                "pas de décharge cette nuit. Retour en Auto à 6h00.",
+                level="info",
+            )
+
+        return results
 
     async def activate_tempo_precharge(
         self, db: AsyncSession, target_soc: int = 95, power_limit: int = -1000
@@ -266,8 +345,6 @@ class ModeController:
         Returns:
             Dictionnaire {battery_id: success} indiquant le succès pour chaque batterie
         """
-        import asyncio
-
         power_watts = (
             power_limit
             if power_limit <= 0
@@ -287,20 +364,7 @@ class ModeController:
             "cd_time": NIGHT_HC_PRECHARGE_DURATION_SEC,
         }
 
-        results = await self.battery_manager.set_mode_all(db, mode_config)
-
-        for retry in range(1, 3):
-            failed = [bid for bid, success in results.items() if not success]
-            if not failed:
-                break
-            logger.info(
-                "retrying_tempo_precharge", retry=retry, failed_batteries=failed
-            )
-            await asyncio.sleep(60.0)
-            retry_results = await self.battery_manager.set_mode_all(db, mode_config)
-            for bid, success in retry_results.items():
-                if success:
-                    results[bid] = True
+        results = await self._apply_mode_with_retry(db, mode_config, max_retries=3)
 
         success_count = sum(1 for success in results.values() if success)
         total_count = len(results)

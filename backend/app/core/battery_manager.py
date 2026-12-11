@@ -426,6 +426,22 @@ class BatteryManager:
                 logger.warning("mode_info_error", battery_id=battery.id, error=str(e))
                 result["mode_info"] = None
 
+            # État du compteur à pince (EM.GetStatus), pour l'alerte CT.
+            await asyncio.sleep(45.0)
+            try:
+                em_status = await self.client.get_em_status(
+                    battery.ip_address, battery.udp_port
+                )
+                result["em_status"] = em_status.model_dump()
+            except Exception as e:
+                logger.warning("em_status_error", battery_id=battery.id, error=str(e))
+                result["em_status"] = None
+
+            result["ct_state"] = self._first_present(
+                (result.get("em_status") or {}).get("ct_state"),
+                (result.get("mode_info") or {}).get("ct_state"),
+            )
+
             # Marquer comme incomplet si Bat.GetStatus a échoué
             if data_incomplete:
                 result["error"] = "Données partielles - Bat.GetStatus timeout"
@@ -572,8 +588,70 @@ class BatteryManager:
         """Return the first value that is not None."""
         return next((value for value in values if value is not None), None)
 
+    async def _active_batteries(
+        self, db: AsyncSession, battery_ids: set[int] | None = None
+    ) -> list[Battery]:
+        """Batteries actives, éventuellement filtrées par ID."""
+        stmt = select(Battery).where(Battery.is_active)
+        db_result = await db.execute(stmt)
+        batteries = list(db_result.scalars().all())
+        if battery_ids is not None:
+            batteries = [b for b in batteries if b.id in battery_ids]
+        return batteries
+
+    async def verify_mode_all(
+        self,
+        db: AsyncSession,
+        expected_mode: str,
+        battery_ids: set[int] | None = None,
+    ) -> dict[int, bool | None]:
+        """Relit le mode de chaque batterie (ES.GetMode) et le compare.
+
+        Args:
+            db: Database session
+            expected_mode: Mode attendu ("auto", "manual", "passive")
+            battery_ids: Limiter à ces batteries (toutes si None)
+
+        Returns:
+            {battery_id: True si conforme, False si autre mode, None si illisible}
+        """
+        batteries = await self._active_batteries(db, battery_ids)
+        expected = expected_mode.lower()
+        verified: dict[int, bool | None] = {}
+
+        for i, battery in enumerate(batteries):
+            if i > 0:
+                await asyncio.sleep(10.0)
+            try:
+                mode_info = await self.client.get_current_mode(
+                    battery.ip_address, battery.udp_port
+                )
+                actual = (mode_info.mode or "").lower()
+                verified[battery.id] = actual == expected
+                log = logger.info if verified[battery.id] else logger.warning
+                log(
+                    "mode_verification",
+                    battery_id=battery.id,
+                    expected=expected,
+                    actual=actual or None,
+                    ok=verified[battery.id],
+                )
+            except Exception as e:
+                logger.warning(
+                    "mode_verification_unreadable",
+                    battery_id=battery.id,
+                    expected=expected,
+                    error=str(e),
+                )
+                verified[battery.id] = None
+
+        return verified
+
     async def set_mode_all(
-        self, db: AsyncSession, mode_config: dict[str, Any]
+        self,
+        db: AsyncSession,
+        mode_config: dict[str, Any],
+        battery_ids: set[int] | None = None,
     ) -> dict[int, bool]:
         """Applique un mode à toutes les batteries avec gestion d'erreurs individuelles.
 
@@ -585,13 +663,12 @@ class BatteryManager:
                 - Pour Passive (charge/décharge directe, affichage type UPS) :
                   {"mode": "passive", "power": int, "cd_time": int}
 
+            battery_ids: Limiter à ces batteries (toutes si None), pour les retries
+
         Returns:
             Dictionnaire {battery_id: success} indiquant le succès pour chaque batterie
         """
-        # Récupérer toutes les batteries actives
-        stmt = select(Battery).where(Battery.is_active)
-        db_result = await db.execute(stmt)
-        batteries = db_result.scalars().all()
+        batteries = await self._active_batteries(db, battery_ids)
 
         if not batteries:
             logger.warning("no_active_batteries_for_mode_change")

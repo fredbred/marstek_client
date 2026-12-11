@@ -15,6 +15,11 @@ def mock_battery_manager() -> MagicMock:
     manager = MagicMock(spec=BatteryManager)
     manager.set_mode_all = AsyncMock()
     manager.get_all_status = AsyncMock()
+
+    async def _verify(db, expected, battery_ids=None):
+        return {bid: True for bid in (battery_ids or [])}
+
+    manager.verify_mode_all = AsyncMock(side_effect=_verify)
     return manager
 
 
@@ -30,11 +35,14 @@ def mock_notification_service() -> MagicMock:
 def mode_controller(
     mock_battery_manager: MagicMock, mock_notification_service: MagicMock
 ) -> ModeController:
-    """Create ModeController with mocks."""
-    return ModeController(
+    """Create ModeController with mocks (sans délais réels)."""
+    controller = ModeController(
         battery_manager=mock_battery_manager,
         notification_service=mock_notification_service,
     )
+    controller.VERIFY_DELAY_SECONDS = 0
+    controller.RETRY_DELAY_SECONDS = 0
+    return controller
 
 
 @pytest.fixture
@@ -88,10 +96,14 @@ async def test_switch_to_manual_night_keeps_auto_when_not_red(
     mock_battery_manager: MagicMock,
     mock_notification_service: MagicMock,
 ) -> None:
-    """Jour non rouge demain : conserve Auto sans appel batterie."""
+    """Jour non rouge demain, blocage nuit désactivé : conserve Auto."""
     from unittest.mock import patch
 
-    with patch("app.core.tempo_service.TempoService") as mock_tempo_cls:
+    settings = MagicMock()
+    settings.scheduler.night_block_discharge = False
+    with patch("app.config.get_settings", return_value=settings), patch(
+        "app.core.tempo_service.TempoService"
+    ) as mock_tempo_cls:
         mock_tempo = MagicMock()
         mock_tempo.__aenter__ = AsyncMock(return_value=mock_tempo)
         mock_tempo.__aexit__ = AsyncMock(return_value=None)
@@ -106,6 +118,42 @@ async def test_switch_to_manual_night_keeps_auto_when_not_red(
     call_args = mock_notification_service.send_notification.call_args
     assert "Auto conservé" in call_args[0][0]
     assert "aucune bascule Manual/UPS" in call_args[0][1]
+
+
+@pytest.mark.asyncio
+async def test_switch_to_manual_night_blocks_discharge_when_not_red(
+    mode_controller: ModeController,
+    mock_db: MagicMock,
+    mock_battery_manager: MagicMock,
+    mock_notification_service: MagicMock,
+) -> None:
+    """Jour non rouge demain, blocage nuit actif : Manual 0 W 22h-6h."""
+    from unittest.mock import patch
+
+    mock_battery_manager.set_mode_all.return_value = {1: True, 2: True, 3: True}
+    settings = MagicMock()
+    settings.scheduler.night_block_discharge = True
+    with patch("app.config.get_settings", return_value=settings), patch(
+        "app.core.tempo_service.TempoService"
+    ) as mock_tempo_cls:
+        mock_tempo = MagicMock()
+        mock_tempo.__aenter__ = AsyncMock(return_value=mock_tempo)
+        mock_tempo.__aexit__ = AsyncMock(return_value=None)
+        mock_tempo.should_activate_precharge = AsyncMock(return_value=False)
+        mock_tempo_cls.return_value = mock_tempo
+
+        results = await mode_controller.switch_to_manual_night(mock_db)
+
+    assert results == {1: True, 2: True, 3: True}
+    mode_config = mock_battery_manager.set_mode_all.call_args[0][1]
+    assert mode_config["mode"] == "manual"
+    cfg = mode_config["config"]
+    assert cfg["power"] == 0
+    assert cfg["start_time"] == "22:00"
+    assert cfg["end_time"] == "06:00"
+    assert cfg["week_set"] == 127
+    assert cfg["enable"] == 1
+    mock_notification_service.send_notification.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -234,3 +282,69 @@ async def test_mode_controller_no_notification_service(
     results = await controller.switch_to_auto_mode(mock_db)
 
     assert results == {1: True, 2: True}
+
+
+@pytest.mark.asyncio
+async def test_mode_readback_mismatch_retries_only_failed_battery(
+    mode_controller: ModeController,
+    mock_db: MagicMock,
+    mock_battery_manager: MagicMock,
+) -> None:
+    """Commande acceptée mais mode relu différent : on réessaie cette batterie seule."""
+    mock_battery_manager.set_mode_all.side_effect = [
+        {1: True, 2: True, 3: True},
+        {2: True},
+    ]
+    mock_battery_manager.verify_mode_all.side_effect = [
+        {1: True, 2: False, 3: True},
+        {2: True},
+    ]
+
+    results = await mode_controller.switch_to_auto_mode(mock_db)
+
+    assert results == {1: True, 2: True, 3: True}
+    assert mock_battery_manager.set_mode_all.call_count == 2
+    retry_call = mock_battery_manager.set_mode_all.call_args_list[1]
+    assert retry_call.kwargs["battery_ids"] == {2}
+    assert mock_battery_manager.verify_mode_all.call_args_list[0][0][1] == "auto"
+
+
+@pytest.mark.asyncio
+async def test_mode_readback_mismatch_persistent_is_failure(
+    mode_controller: ModeController,
+    mock_db: MagicMock,
+    mock_battery_manager: MagicMock,
+) -> None:
+    """Mode jamais confirmé après toutes les tentatives : échec."""
+    mock_battery_manager.set_mode_all.side_effect = [
+        {1: True, 2: True},
+        {2: True},
+        {2: True},
+    ]
+    mock_battery_manager.verify_mode_all.side_effect = [
+        {1: True, 2: False},
+        {2: False},
+        {2: False},
+    ]
+
+    results = await mode_controller.switch_to_auto_mode(mock_db, max_retries=3)
+
+    assert results == {1: True, 2: False}
+    assert mock_battery_manager.set_mode_all.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_mode_readback_unreadable_keeps_command_result(
+    mode_controller: ModeController,
+    mock_db: MagicMock,
+    mock_battery_manager: MagicMock,
+) -> None:
+    """Relecture impossible (timeout) : on garde le résultat de la commande."""
+    mock_battery_manager.set_mode_all.return_value = {1: True}
+    mock_battery_manager.verify_mode_all.side_effect = None
+    mock_battery_manager.verify_mode_all.return_value = {1: None}
+
+    results = await mode_controller.switch_to_auto_mode(mock_db)
+
+    assert results == {1: True}
+    mock_battery_manager.set_mode_all.assert_called_once()
