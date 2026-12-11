@@ -521,28 +521,17 @@ async def test_set_mode_manual(
 async def test_send_command_response_id_mismatch(
     client: MarstekUDPClient, mock_socket: MagicMock
 ) -> None:
-    """Test handling of response ID mismatch."""
-    # First response with wrong ID
-    wrong_response = json.dumps(
+    """Réponse de la bonne IP avec un id faux (bug firmware) : acceptée."""
+    wrong_id_response = json.dumps(
         {
-            "id": 999,  # Wrong ID
-            "src": "VenusC-test",
-            "result": {"id": 0, "soc": 98},
-        }
-    ).encode("utf-8")
-
-    # Second response with correct ID
-    correct_response = json.dumps(
-        {
-            "id": 1,  # Correct ID
+            "id": 0,  # Le firmware renvoie souvent 0
             "src": "VenusC-test",
             "result": {"id": 0, "soc": 98},
         }
     ).encode("utf-8")
 
     mock_socket.recvfrom.side_effect = [
-        (wrong_response, ("192.168.1.100", 30000)),
-        (correct_response, ("192.168.1.100", 30000)),
+        (wrong_id_response, ("192.168.1.100", 30000)),
     ]
 
     with patch.object(client, "_create_socket", return_value=mock_socket):
@@ -550,8 +539,33 @@ async def test_send_command_response_id_mismatch(
             "192.168.1.100", 30000, {"method": "Bat.GetStatus", "params": {"id": 0}}
         )
 
-        # Should eventually get correct response
-        assert response["id"] == 1
+    assert response["result"]["soc"] == 98
+    assert mock_socket.recvfrom.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_send_command_response_from_other_host_is_ignored(
+    client: MarstekUDPClient, mock_socket: MagicMock
+) -> None:
+    """Réponse venant d'une autre IP : ignorée, nouvelle tentative."""
+    other_host = json.dumps(
+        {"id": 1, "src": "VenusC-other", "result": {"id": 0, "soc": 10}}
+    ).encode("utf-8")
+    ours = json.dumps(
+        {"id": 2, "src": "VenusC-test", "result": {"id": 0, "soc": 98}}
+    ).encode("utf-8")
+
+    mock_socket.recvfrom.side_effect = [
+        (other_host, ("192.168.1.101", 30000)),
+        (ours, ("192.168.1.100", 30000)),
+    ]
+
+    with patch.object(client, "_create_socket", return_value=mock_socket):
+        response = await client.send_command(
+            "192.168.1.100", 30000, {"method": "Bat.GetStatus", "params": {"id": 0}}
+        )
+
+    assert response["result"]["soc"] == 98
 
 
 @pytest.mark.asyncio

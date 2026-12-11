@@ -1,7 +1,7 @@
 """Scheduled jobs for battery management."""
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -326,11 +326,10 @@ async def job_monitor_batteries() -> None:
 
             from app.models import Battery
 
-            # Lecture seule : une seule tentative par requête. Une batterie qui
-            # ne répond pas sera relue au prochain relevé ; les retries
-            # multiplient le trafic, qui perturbe la liaison avec le CT.
+            # Lecture seule : 2 tentatives par requête (un paquet UDP se perd
+            # parfois). Pas plus : le trafic perturbe la liaison avec le CT.
             manager = BatteryManager(
-                client=MarstekUDPClient(timeout=15.0, max_retries=1)
+                client=MarstekUDPClient(timeout=15.0, max_retries=2)
             )
 
             stmt = select(Battery).where(Battery.is_active)
@@ -346,21 +345,20 @@ async def job_monitor_batteries() -> None:
                     total=len(batteries),
                 )
                 refreshed = await manager.refresh_single_battery(battery)
-                reachable = refreshed.get("bat_status") is not None and not (
-                    refreshed.get("stale") or refreshed.get("error")
-                )
+                reachable = bool(refreshed.get("reachable"))
 
                 if reachable:
                     await db.execute(
                         update(Battery)
                         .where(Battery.id == battery.id)
-                        .values(last_seen_at=datetime.utcnow())
+                        .values(last_seen_at=datetime.now(UTC))
                     )
 
                 event = alert_tracker.record_reachability(battery.id, reachable)
                 if event:
                     events.append((event, battery))
                 if reachable:
+                    # ct_state None (EM.GetStatus perdu) : ignoré par le tracker.
                     ct_event = alert_tracker.record_ct_state(
                         battery.id, refreshed.get("ct_state")
                     )
@@ -525,7 +523,7 @@ async def job_health_check() -> None:
                     await db.execute(
                         update(Battery)
                         .where(Battery.id == battery.id)
-                        .values(last_seen_at=datetime.utcnow())
+                        .values(last_seen_at=datetime.now(UTC))
                     )
 
                     logger.debug(

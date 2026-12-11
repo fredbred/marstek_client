@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -83,7 +83,7 @@ class BatteryManager:
                     # Mettre à jour les informations
                     existing_battery.ip_address = device_info.ip
                     existing_battery.wifi_mac = device_info.wifi_mac
-                    existing_battery.last_seen_at = datetime.utcnow()
+                    existing_battery.last_seen_at = datetime.now(UTC)
                     battery = existing_battery
 
                     logger.info(
@@ -101,7 +101,7 @@ class BatteryManager:
                         ble_mac=device_info.ble_mac,
                         wifi_mac=device_info.wifi_mac,
                         is_active=True,
-                        last_seen_at=datetime.utcnow(),
+                        last_seen_at=datetime.now(UTC),
                     )
                     db.add(battery)
                     await db.flush()  # Pour obtenir l'ID
@@ -290,6 +290,14 @@ class BatteryManager:
         try:
             result = await self._get_single_battery_status(battery)
 
+            # Joignable si au moins une lecture a abouti (une lecture UDP isolée
+            # peut se perdre sans que la batterie soit hors ligne).
+            reachable = any(
+                result.get(key) is not None
+                for key in ("bat_status", "es_status", "mode_info", "em_status")
+            )
+            result["reachable"] = reachable
+
             # Tracker la connectivité
             success = result.get("bat_status") is not None
             error_type = None
@@ -335,7 +343,11 @@ class BatteryManager:
                     )
                     # Marquer le cache comme stale mais garder les données
                     _battery_status_cache[battery.id]["stale"] = True
-                    return _battery_status_cache[battery.id]
+                    return {
+                        **_battery_status_cache[battery.id],
+                        "reachable": reachable,
+                        "ct_state": result.get("ct_state"),
+                    }
                 else:
                     # Pas de cache précédent valide - stocker l'erreur
                     _battery_status_cache[battery.id] = result

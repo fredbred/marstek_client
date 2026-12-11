@@ -137,17 +137,28 @@ class MarstekUDPClient:
                 response_json = response_data.decode("utf-8")
                 response = json.loads(response_json)
 
-                # Verify response ID matches request
-                if response.get("id") != request_id:
+                # Une réponse venant d'une autre IP n'est pas pour nous.
+                if addr[0] != ip:
                     logger.warning(
-                        "marstek_response_id_mismatch",
+                        "marstek_response_from_other_host",
+                        expected_ip=ip,
+                        received_from=addr[0],
+                        port=port,
+                    )
+                    sock.close()
+                    continue
+
+                # Le firmware Venus E ne renvoie pas toujours l'id de la requête
+                # (souvent 0). Chaque requête a son propre socket, donc une
+                # réponse de la bonne IP sur ce socket est bien la nôtre.
+                if response.get("id") != request_id:
+                    logger.debug(
+                        "marstek_response_id_mismatch_accepted",
                         expected_id=request_id,
                         received_id=response.get("id"),
                         ip=ip,
                         port=port,
                     )
-                    sock.close()
-                    continue
 
                 # Check for JSON-RPC error
                 if "error" in response:
