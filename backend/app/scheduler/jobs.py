@@ -346,6 +346,14 @@ async def job_monitor_batteries() -> None:
                 )
                 refreshed = await manager.refresh_single_battery(battery)
                 reachable = bool(refreshed.get("reachable"))
+                logger.info(
+                    "battery_monitored",
+                    battery_id=battery.id,
+                    reachable=reachable,
+                    mode=(refreshed.get("mode_info") or {}).get("mode"),
+                    soc=(refreshed.get("bat_status") or {}).get("soc"),
+                    ct_state=refreshed.get("ct_state"),
+                )
 
                 if reachable:
                     await db.execute(
