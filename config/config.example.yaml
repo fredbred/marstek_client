@@ -1,20 +1,21 @@
 # Configuration Marstek Automation
 
 # Batteries Marstek
-# Port UDP: 30000 par défaut Marstek ; 49154 uniquement pour la batterie 2 si configurée ainsi.
+# Port UDP de l'Open API, réglé par batterie dans l'app Marstek (30000 par défaut).
+# Installation actuelle : 49152, 49153, 49154.
 batteries:
   - id: "battery_1"
     name: "Batterie Salon"
     ip: "192.168.1.100"
-    port: 30000  # Port Marstek par défaut
+    port: 49152
   - id: "battery_2"
     name: "Batterie Garage"
     ip: "192.168.1.101"
-    port: 49154  # Port modifié dans l'app Marstek pour cette batterie
+    port: 49153
   - id: "battery_3"
     name: "Batterie Cave"
     ip: "192.168.1.102"
-    port: 30000  # Port Marstek par défaut
+    port: 49154
 
 # Modes de fonctionnement
 modes:
